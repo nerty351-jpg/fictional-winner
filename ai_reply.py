@@ -15,8 +15,24 @@ import requests
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+
+# Модель gemini-2.5-flash отключена Google досрочно (официальная дата
+# отключения — 16 октября 2026, но 404 на неё стали приходить раньше).
+# Если задана переменная окружения GEMINI_MODEL — используем только её.
+# Иначе пробуем по очереди несколько актуальных моделей: первая, которая
+# ответит без 404, "запоминается" и используется дальше в этом запуске.
+_ENV_MODEL = os.getenv("GEMINI_MODEL")
+FALLBACK_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+]
+MODEL_CANDIDATES = [_ENV_MODEL] if _ENV_MODEL else FALLBACK_MODELS
+_working_model: str | None = None
+
+
+def _api_url(model: str) -> str:
+    return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
 def is_configured() -> bool:
@@ -49,17 +65,31 @@ def generate_reply(user_message: str, persona: str) -> str | None:
         },
     }
 
-    try:
-        resp = requests.post(
-            API_URL,
-            params={"key": GEMINI_API_KEY},
-            json=payload,
-            timeout=25,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as e:
-        logger.warning(f"Ошибка запроса к Gemini: {e}")
+    global _working_model
+    models_to_try = [_working_model] if _working_model else MODEL_CANDIDATES
+
+    data = None
+    last_error: Exception | None = None
+    for model in models_to_try:
+        try:
+            resp = requests.post(
+                _api_url(model),
+                params={"key": GEMINI_API_KEY},
+                json=payload,
+                timeout=25,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            _working_model = model  # запоминаем рабочую модель
+            break
+        except Exception as e:
+            last_error = e
+            logger.warning(f"Ошибка запроса к Gemini (модель {model}): {e}")
+            _working_model = None
+            continue
+
+    if data is None:
+        logger.warning(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
         return None
 
     candidates = data.get("candidates") or []
