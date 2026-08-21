@@ -16,11 +16,6 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Модель gemini-2.5-flash отключена Google досрочно (официальная дата
-# отключения — 16 октября 2026, но 404 на неё стали приходить раньше).
-# Если задана переменная окружения GEMINI_MODEL — используем только её.
-# Иначе пробуем по очереди несколько актуальных моделей: первая, которая
-# ответит без 404, "запоминается" и используется дальше в этом запуске.
 _ENV_MODEL = os.getenv("GEMINI_MODEL")
 FALLBACK_MODELS = [
     "gemini-3.6-flash",
@@ -40,13 +35,6 @@ def is_configured() -> bool:
 
 
 def generate_reply(user_message: str, persona: str) -> str | None:
-    """
-    Запрашивает у Gemini короткий ответ в заданном "характере" (persona)
-    на сообщение собеседника. Возвращает текст ответа или None, если
-    ключ не задан, произошла ошибка, либо модель ничего не вернула.
-    Это синхронная (блокирующая) функция — вызывающий код должен
-    запускать её в отдельном потоке (asyncio.to_thread).
-    """
     if not GEMINI_API_KEY:
         logger.warning("GEMINI_API_KEY не задан — ИИ-ответ невозможен.")
         return None
@@ -61,7 +49,8 @@ def generate_reply(user_message: str, persona: str) -> str | None:
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 1.0,
-            "maxOutputTokens": 200,
+            "maxOutputTokens": 500,
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
 
@@ -80,7 +69,7 @@ def generate_reply(user_message: str, persona: str) -> str | None:
             )
             resp.raise_for_status()
             data = resp.json()
-            _working_model = model  # запоминаем рабочую модель
+            _working_model = model
             break
         except Exception as e:
             last_error = e
@@ -96,6 +85,13 @@ def generate_reply(user_message: str, persona: str) -> str | None:
     if not candidates:
         logger.warning(f"Gemini не вернул вариантов ответа: {data}")
         return None
+
+    finish_reason = candidates[0].get("finishReason")
+    if finish_reason == "MAX_TOKENS":
+        logger.warning(
+            "Ответ Gemini обрезан по лимиту токенов (finishReason=MAX_TOKENS) — "
+            "увеличьте maxOutputTokens при повторении проблемы."
+        )
 
     parts = candidates[0].get("content", {}).get("parts", [])
     text = "".join(p.get("text", "") for p in parts).strip()
